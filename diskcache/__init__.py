@@ -2,6 +2,7 @@
 
 from .core import Cache, Disk, UnknownFileWarning, EmptyDirWarning, Timeout
 from .core import DEFAULT_SETTINGS, ENOVAL, EVICTION_POLICY, UNKNOWN
+from .core import SafeUnpickler, UNSAFE_PICKLE_ALLOW_ALL
 from .fanout import FanoutCache
 from .persistent import Deque, Index
 
@@ -18,6 +19,8 @@ __all__ = [
     'FanoutCache',
     'Deque',
     'Index',
+    'SafeUnpickler',
+    'UNSAFE_PICKLE_ALLOW_ALL',
 ]
 
 try:

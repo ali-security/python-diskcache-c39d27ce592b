@@ -12,6 +12,7 @@ import io
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -842,6 +843,16 @@ class PicklingSideEffect(object):
         return {}
 
 
+class Exploit(object):
+    "Malicious object: unpickling it calls `func` with `args`."
+    def __init__(self, func, *args):
+        self.func = func
+        self.args = args
+
+    def __reduce__(self):
+        return self.func, self.args
+
+
 @override_settings(CACHES=caches_setting_for_tests(
     BACKEND='diskcache.DjangoCache',
 ))
@@ -1001,3 +1012,65 @@ class DiskCacheTests(BaseCacheTests, TestCase):
 
         self.assertEqual(hits2, hits1 + count)
         self.assertEqual(misses2, misses1)
+
+    def test_pickle_unrestricted_by_default(self):
+        # Django caches arbitrary objects so unpickling stays unrestricted
+        # unless the allowed_classes option is set (CVE-2025-69872).
+        from diskcache.djangocache import DjangoCache
+
+        directory = tempfile.mkdtemp()
+        params = {'SHARDS': 1, 'OPTIONS': {}}
+        django_cache = DjangoCache(directory, params)
+        try:
+            value = {'function': f, 'class': C, 'object': Exploit(len, 'ab')}
+            django_cache.set('key', value)
+            result = django_cache.get('key')
+            self.assertEqual(result['function'], f)
+            self.assertEqual(result['class'], C)
+            self.assertEqual(result['object'], 2)
+
+            deque = django_cache.deque('deque')
+            deque.append(C)
+            self.assertEqual(django_cache.deque('deque')[0], C)
+            deque._cache.close()
+
+            index = django_cache.index('index')
+            index['key'] = f
+            self.assertEqual(django_cache.index('index')['key'], f)
+            index._cache.close()
+        finally:
+            django_cache.close()
+            shutil.rmtree(directory, ignore_errors=True)
+
+        self.assertEqual(params, {'SHARDS': 1, 'OPTIONS': {}})
+
+    def test_pickle_allowed_classes_option(self):
+        from diskcache.core import DBNAME
+        from diskcache.djangocache import DjangoCache
+
+        directory = tempfile.mkdtemp()
+        marker = os.path.join(tempfile.mkdtemp(), 'pwned')
+        params = {'SHARDS': 1, 'OPTIONS': {'allowed_classes': None}}
+        django_cache = DjangoCache(directory, params)
+        try:
+            django_cache.set('key', ('value',))
+            self.assertEqual(django_cache.get('key'), ('value',))
+
+            data = pickle.dumps(Exploit(os.makedirs, marker))
+            con = sqlite3.connect(os.path.join(directory, '000', DBNAME))
+            try:
+                with con:
+                    con.execute(
+                        'UPDATE Cache SET value = ?', (sqlite3.Binary(data),)
+                    )
+            finally:
+                con.close()
+
+            with self.assertRaises(pickle.UnpicklingError):
+                django_cache.get('key')
+
+            self.assertFalse(os.path.exists(marker))
+        finally:
+            django_cache.close()
+            shutil.rmtree(directory, ignore_errors=True)
+            shutil.rmtree(os.path.dirname(marker), ignore_errors=True)

@@ -13,18 +13,22 @@ from .persistent import Deque, Index
 class FanoutCache(object):
     "Cache that shards keys and values."
     def __init__(self, directory, shards=8, timeout=0.010, disk=Disk,
-                 **settings):
+                 allowed_classes=None, **settings):
         """Initialize cache instance.
 
         :param str directory: cache directory
         :param int shards: number of shards to distribute writes
         :param float timeout: SQLite connection timeout
         :param disk: `Disk` instance for serialization
+        :param allowed_classes: (module, name) pairs of extra classes allowed
+            when unpickling, passed to every `Cache` (default None, only
+            plain data types); see `Disk`
         :param settings: any of `DEFAULT_SETTINGS`
 
         """
         self._directory = directory
         self._count = shards
+        self._allowed_classes = allowed_classes
         default_size_limit = DEFAULT_SETTINGS['size_limit']
         size_limit = settings.pop('size_limit', default_size_limit) / shards
         self._shards = tuple(
@@ -32,6 +36,7 @@ class FanoutCache(object):
                 op.join(directory, '%03d' % num),
                 timeout=timeout,
                 disk=disk,
+                allowed_classes=allowed_classes,
                 size_limit=size_limit,
                 **settings
             )
@@ -478,7 +483,13 @@ class FanoutCache(object):
 
 
     def __getstate__(self):
-        return (self._directory, self._count, self.timeout, type(self.disk))
+        return (
+            self._directory,
+            self._count,
+            self.timeout,
+            type(self.disk),
+            self._allowed_classes,
+        )
 
 
     def __setstate__(self, state):
@@ -557,7 +568,12 @@ class FanoutCache(object):
         except KeyError:
             parts = name.split('/')
             directory = op.join(self._directory, 'deque', *parts)
-            temp = Deque(directory=directory)
+            cache = Cache(
+                directory,
+                allowed_classes=self._allowed_classes,
+                eviction_policy='none',
+            )
+            temp = Deque.fromcache(cache)
             _deques[name] = temp
             return temp
 
@@ -590,6 +606,11 @@ class FanoutCache(object):
         except KeyError:
             parts = name.split('/')
             directory = op.join(self._directory, 'index', *parts)
-            temp = Index(directory)
+            cache = Cache(
+                directory,
+                allowed_classes=self._allowed_classes,
+                eviction_policy='none',
+            )
+            temp = Index.fromcache(cache)
             _indexes[name] = temp
             return temp

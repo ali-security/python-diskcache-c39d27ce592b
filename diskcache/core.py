@@ -20,6 +20,9 @@ import zlib
 
 if sys.hexversion < 0x03000000:
     import cPickle as pickle  # pylint: disable=import-error
+    # cPickle.Unpickler cannot be subclassed so SafeUnpickler extends the
+    # pure-Python unpickler.
+    from pickle import Unpickler as _Unpickler  # pylint: disable=ungrouped-imports
     # ISSUE #25 Fix for http://bugs.python.org/issue10211
     from cStringIO import StringIO as BytesIO  # pylint: disable=import-error
     TextType = unicode  # pylint: disable=invalid-name,undefined-variable
@@ -29,6 +32,7 @@ if sys.hexversion < 0x03000000:
     io_open = io.open  # pylint: disable=invalid-name
 else:
     import pickle
+    from pickle import Unpickler as _Unpickler  # pylint: disable=ungrouped-imports
     from io import BytesIO  # pylint: disable=ungrouped-imports
     TextType = str
     BytesType = bytes
@@ -114,20 +118,159 @@ EVICTION_POLICY = {
     },
 }
 
+# Default (module, name) pairs that may be loaded when unpickling keys and
+# values. Only plain data types are allowed so that tampered cache data cannot
+# run code when it is read (CVE-2025-69872).
+_SAFE_CLASSES = frozenset([
+    ('builtins', 'bool'),
+    ('builtins', 'bytearray'),
+    ('builtins', 'bytes'),
+    ('builtins', 'complex'),
+    ('builtins', 'dict'),
+    ('builtins', 'float'),
+    ('builtins', 'frozenset'),
+    ('builtins', 'int'),
+    ('builtins', 'list'),
+    ('builtins', 'object'),
+    ('builtins', 'range'),
+    ('builtins', 'set'),
+    ('builtins', 'slice'),
+    ('builtins', 'str'),
+    ('builtins', 'tuple'),
+    # Python 2 and pickle protocols 0-2 refer to built-ins by their Python 2
+    # names, which the unpickler maps back to the same objects as above.
+    ('__builtin__', 'bool'),
+    ('__builtin__', 'bytearray'),
+    ('__builtin__', 'bytes'),
+    ('__builtin__', 'complex'),
+    ('__builtin__', 'dict'),
+    ('__builtin__', 'float'),
+    ('__builtin__', 'frozenset'),
+    ('__builtin__', 'int'),
+    ('__builtin__', 'list'),
+    ('__builtin__', 'long'),
+    ('__builtin__', 'object'),
+    ('__builtin__', 'range'),
+    ('__builtin__', 'set'),
+    ('__builtin__', 'slice'),
+    ('__builtin__', 'str'),
+    ('__builtin__', 'tuple'),
+    ('__builtin__', 'unicode'),
+    ('__builtin__', 'xrange'),
+    ('_codecs', 'encode'),
+    ('copy_reg', '_reconstructor'),
+    ('copyreg', '_reconstructor'),
+    ('collections', 'OrderedDict'),
+    ('collections', 'defaultdict'),
+    ('collections', 'deque'),
+    ('datetime', 'date'),
+    ('datetime', 'datetime'),
+    ('datetime', 'time'),
+    ('datetime', 'timedelta'),
+    ('datetime', 'timezone'),
+    ('decimal', 'Decimal'),
+    ('fractions', 'Fraction'),
+    ('diskcache.core', 'Constant'),
+])
+
+# Sentinel for `allowed_classes` that disables the unpickling restrictions.
+UNSAFE_PICKLE_ALLOW_ALL = 'UNSAFE_PICKLE_ALLOW_ALL'
+
+# Settings that would change the unpickling allow-list of the Disk. They are
+# never read from or stored in the Settings table: the cache database itself
+# is untrusted input.
+_ALLOWED_CLASSES_SETTINGS = ('disk_allowed_classes', 'disk__allowed_classes')
+
+
+def _resolve_allowed_classes(allowed_classes):
+    """Return set of (module, name) pairs allowed when unpickling.
+
+    :param allowed_classes: extra (module, name) pairs, None for the defaults
+        or ``UNSAFE_PICKLE_ALLOW_ALL``
+    :return: frozenset of allowed pairs, or None when unrestricted
+
+    """
+    if allowed_classes is None:
+        return _SAFE_CLASSES
+    if isinstance(allowed_classes, (TextType, BytesType)):
+        if allowed_classes == UNSAFE_PICKLE_ALLOW_ALL:
+            return None  # Unrestricted unpickling.
+        raise ValueError(
+            'allowed_classes must be (module, name) pairs or'
+            ' UNSAFE_PICKLE_ALLOW_ALL'
+        )
+    return _SAFE_CLASSES.union(
+        (module, name) for module, name in allowed_classes
+    )
+
+
+class SafeUnpickler(_Unpickler):
+    """Unpickler that only loads allowed classes.
+
+    Any global (class, function, etc.) whose ``(module, name)`` pair is not in
+    `allowed_classes` is rejected with ``pickle.UnpicklingError``.
+
+    """
+    def __init__(self, file, allowed_classes):
+        """Initialize unpickler instance.
+
+        :param file: binary file-like object to read from
+        :param allowed_classes: set of allowed (module, name) pairs
+
+        """
+        _Unpickler.__init__(self, file)
+        self._allowed_classes = allowed_classes
+
+
+    def find_class(self, module, name):
+        if (module, name) not in self._allowed_classes:
+            raise pickle.UnpicklingError(
+                'Disallowed class: %s.%s. To allow this class, pass'
+                ' allowed_classes={(%r, %r)} to the Disk or Cache'
+                ' constructor.' % (module, name, module, name)
+            )
+        return _Unpickler.find_class(self, module, name)
+
 
 class Disk(object):
     "Cache key and value serialization for SQLite database and files."
-    def __init__(self, directory, min_file_size=0, pickle_protocol=0):
+    def __init__(self, directory, min_file_size=0, pickle_protocol=0,
+                 allowed_classes=None):
         """Initialize disk instance.
+
+        Unpickling is restricted to plain data types (the built-in scalars and
+        containers, some `collections`, `datetime`, `decimal` and `fractions`
+        types). Other classes must be listed in `allowed_classes`.
 
         :param str directory: directory path
         :param int min_file_size: minimum size for file use
         :param int pickle_protocol: pickle protocol for serialization
+        :param allowed_classes: (module, name) pairs of extra classes allowed
+            when unpickling (default None, only plain data types); pass
+            ``UNSAFE_PICKLE_ALLOW_ALL`` to remove all restrictions, which is
+            unsafe when others can write to the cache directory
 
         """
         self._directory = directory
         self.min_file_size = min_file_size
         self.pickle_protocol = pickle_protocol
+        self._allowed_classes = _resolve_allowed_classes(allowed_classes)
+
+
+    def _safe_load(self, file):
+        """Unpickle object from `file` loading only allowed classes.
+
+        :param file: binary file-like object to read from
+        :return: unpickled Python object
+        :raises pickle.UnpicklingError: if a disallowed class is referenced
+
+        """
+        # Disk subclasses may not call Disk.__init__ so default to the safe
+        # allow-list when the attribute is missing.
+        allowed_classes = getattr(self, '_allowed_classes', _SAFE_CLASSES)
+        if allowed_classes is None:
+            return pickle.load(file)
+        return SafeUnpickler(file, allowed_classes).load()
 
 
     def hash(self, key):
@@ -187,7 +330,7 @@ class Disk(object):
         if raw:
             return BytesType(key) if type(key) is sqlite3.Binary else key
         else:
-            return pickle.load(BytesIO(key))
+            return self._safe_load(BytesIO(key))
 
 
     def store(self, value, read, key=UNKNOWN):
@@ -279,9 +422,9 @@ class Disk(object):
         elif mode == MODE_PICKLE:
             if value is None:
                 with open(op.join(self._directory, filename), 'rb') as reader:
-                    return pickle.load(reader)
+                    return self._safe_load(reader)
             else:
-                return pickle.load(BytesIO(value))
+                return self._safe_load(BytesIO(value))
 
 
     def filename(self, key=UNKNOWN, value=UNKNOWN):
@@ -359,12 +502,18 @@ class EmptyDirWarning(UserWarning):
 class Cache(object):
     "Disk and file backed cache."
     # pylint: disable=bad-continuation
-    def __init__(self, directory, timeout=60, disk=Disk, **settings):
+    def __init__(self, directory, timeout=60, disk=Disk, allowed_classes=None,
+                 **settings):
         """Initialize cache instance.
 
         :param str directory: cache directory
         :param float timeout: SQLite connection timeout
         :param disk: Disk type or subclass for serialization
+        :param allowed_classes: (module, name) pairs of extra classes allowed
+            when unpickling, set on the Disk (default None, only plain data
+            types); pass ``UNSAFE_PICKLE_ALLOW_ALL`` to remove all
+            restrictions, which is unsafe when others can write to the cache
+            directory
         :param settings: any of DEFAULT_SETTINGS
 
         """
@@ -372,6 +521,8 @@ class Cache(object):
             assert issubclass(disk, Disk)
         except (TypeError, AssertionError):
             raise ValueError('disk must subclass diskcache.Disk')
+
+        disk_allowed_classes = _resolve_allowed_classes(allowed_classes)
 
         self._directory = directory
         self._timeout = 0  # Manually handle retries during initialization.
@@ -406,6 +557,9 @@ class Cache(object):
         for key in METADATA:
             sets.pop(key, None)
 
+        for key in _ALLOWED_CLASSES_SETTINGS:
+            sets.pop(key, None)
+
         # Chance to set pragmas before any tables are created.
 
         for key, value in sorted(sets.items()):
@@ -425,6 +579,12 @@ class Cache(object):
         }
         self._disk = disk(directory, **kwargs)
 
+        # Set on the instance rather than passed to `disk` so that Disk
+        # subclasses with their own __init__ signature keep working.
+
+        if allowed_classes is not None:
+            self._disk._allowed_classes = disk_allowed_classes
+
         # Set cached attributes: updates settings and sets pragmas.
 
         for key, value in sets.items():
@@ -436,6 +596,10 @@ class Cache(object):
             query = 'INSERT OR IGNORE INTO Settings VALUES (?, ?)'
             sql(query, (key, value))
             self.reset(key)
+
+        # Set after the Settings table attributes so it cannot be overridden.
+
+        self._allowed_classes = allowed_classes
 
         (self._page_size,), = sql('PRAGMA page_size').fetchall()
 
@@ -1857,7 +2021,12 @@ class Cache(object):
 
 
     def __getstate__(self):
-        return (self.directory, self.timeout, type(self.disk))
+        return (
+            self.directory,
+            self.timeout,
+            type(self.disk),
+            self._allowed_classes,
+        )
 
 
     def __setstate__(self, state):
@@ -1941,7 +2110,9 @@ class Cache(object):
                     time.sleep(0.001)
         elif key.startswith('disk_'):
             attr = key[5:]
-            setattr(self._disk, attr, value)
+            # The unpickling allow-list is never set from Settings.
+            if key not in _ALLOWED_CLASSES_SETTINGS:
+                setattr(self._disk, attr, value)
 
         setattr(self, key, value)
         return value
