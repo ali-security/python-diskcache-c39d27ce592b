@@ -1,0 +1,44 @@
+name: seal-build
+
+# Build-and-pack only: the test suite runs on Travis (.travis.yml).
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.7"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install release-era build tools
+        # Published wheel says "Generator: bdist_wheel (0.31.0)"; PKG-INFO is
+        # Metadata-Version 1.1, which setuptools of late 2018 emits.
+        run: python -m pip install "setuptools==40.6.2" "wheel==0.31.0"
+      - name: Restore release-time file list
+        # The 3.1.1 sdist was built from the maintainer's working tree with no
+        # VCS file-finder plugin, so setuptools reused a stale
+        # diskcache.egg-info/SOURCES.txt whose list equals `git ls-files` at
+        # v2.4.1 (no docs case studies, no tests/test_deque.py etc.). Seed that
+        # list, and ship the release's pristine .travis.yml (it is in the list).
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/grantjenks/python-diskcache \
+            refs/tags/v2.4.1:refs/tags/v2.4.1 refs/tags/v3.1.1:refs/tags/v3.1.1
+          git checkout v3.1.1 -- .travis.yml
+          mkdir -p diskcache.egg-info
+          git ls-tree -r --name-only v2.4.1 > diskcache.egg-info/SOURCES.txt
+      - name: Build sdist and wheel
+        run: |
+          # Published wheel is tagged py2.py3 while setup.cfg sets no
+          # universal flag, so the release was built with --universal.
+          python setup.py sdist bdist_wheel --universal
+          ls -la dist
+          tar tzf dist/diskcache-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
